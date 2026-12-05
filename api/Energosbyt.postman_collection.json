@@ -2,11 +2,11 @@
   "info": {
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
     "description": "Учебные запросы и примеры ответов. PATCH и POST изменяют данные.",
-    "name": "Energosbyt — Lab 1"
+    "name": "Energosbyt"
   },
   "variable": [
     {
-      "value": "http://localhost:8080",
+      "value": "http://localhost:8081",
       "key": "base_url"
     },
     {
@@ -198,67 +198,6 @@
         {
           "script": {
             "exec": [
-              "pm.test(\"Expected status\", function () { pm.response.to.have.status(201); });"
-            ],
-            "type": "text/javascript"
-          },
-          "listen": "test"
-        }
-      ],
-      "response": [
-        {
-          "originalRequest": {
-            "header": [
-              {
-                "value": "application/json",
-                "key": "Content-Type"
-              }
-            ],
-            "body": {
-              "options": {
-                "raw": {
-                  "language": "json"
-                }
-              },
-              "raw": "{\r\n  \"reading_date\": \"2026-10-01\",\r\n  \"night_kw\": 300,\r\n  \"day_kw\": 1250,\r\n  \"tariff_id\": 1,\r\n  \"user_id\": 1,\r\n  \"gauge_id\": 1001\r\n}",
-              "mode": "raw"
-            },
-            "method": "POST",
-            "url": "{{base_url}}/realty/{{realty_id}}/readings"
-          },
-          "name": "Example",
-          "header": [],
-          "body": "",
-          "status": "Created",
-          "code": 201
-        }
-      ],
-      "name": "Submit or correct reading",
-      "request": {
-        "header": [
-          {
-            "value": "application/json",
-            "key": "Content-Type"
-          }
-        ],
-        "body": {
-          "options": {
-            "raw": {
-              "language": "json"
-            }
-          },
-          "raw": "{\r\n  \"reading_date\": \"2026-10-01\",\r\n  \"night_kw\": 300,\r\n  \"day_kw\": 1250,\r\n  \"tariff_id\": 1,\r\n  \"user_id\": 1,\r\n  \"gauge_id\": 1001\r\n}",
-          "mode": "raw"
-        },
-        "method": "POST",
-        "url": "{{base_url}}/realty/{{realty_id}}/readings"
-      }
-    },
-    {
-      "event": [
-        {
-          "script": {
-            "exec": [
               "pm.test(\"Expected status\", function () { pm.response.to.have.status(200); });"
             ],
             "type": "text/javascript"
@@ -328,6 +267,44 @@
         "header": [],
         "method": "GET",
         "url": "{{base_url}}/realty/{{realty_id}}/invoices?limit=10&offset=0"
+      }
+    },
+    {
+      "event": [
+        {
+          "script": {
+            "exec": [
+              "pm.test(\"Expected status\", function () { pm.response.to.have.status(200); });"
+            ],
+            "type": "text/javascript"
+          },
+          "listen": "test"
+        }
+      ],
+      "response": [
+        {
+          "originalRequest": {
+            "header": [],
+            "method": "GET",
+            "url": "{{base_url}}/realty/{{realty_id}}/payments?limit=10&offset=0"
+          },
+          "name": "Example",
+          "header": [
+            {
+              "value": "application/json",
+              "key": "Content-Type"
+            }
+          ],
+          "body": "{\n  \"payments\": [\n    {\n      \"price\": 46500,\n      \"invoice_deadline\": \"2026-11-10\",\n      \"created_at\": \"2026-11-10 09:00:00\"\n    }\n  ],\n  \"count\": 1\n}",
+          "status": "OK",
+          "code": 200
+        }
+      ],
+      "name": "Get payments",
+      "request": {
+        "header": [],
+        "method": "GET",
+        "url": "{{base_url}}/realty/{{realty_id}}/payments?limit=10&offset=0"
       }
     },
     {

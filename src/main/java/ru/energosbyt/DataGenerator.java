@@ -10,7 +10,7 @@ import java.time.YearMonth;
 import java.time.temporal.ChronoUnit;
 
 /**
- * Генерирует воспроизводимые CSV с накопительными показаниями и месячными счетами. Строки записываются сразу
+ * Генерирует воспроизводимые CSV со справочниками, привязками и месячными счетами. Строки записываются сразу
  * в файлы, без хранения полного набора в памяти.
  */
 public final class DataGenerator {
@@ -22,7 +22,7 @@ public final class DataGenerator {
     private DataGenerator() { }
 
     /**
-     * Перезаписывает CSV для 1 000 объектов за период START–END, включая корректировки и замены счётчиков.
+     * Перезаписывает CSV для 1 000 объектов за период START–END, включая замены счётчиков.
      *
      * @param directory каталог выходных CSV
      * @throws IOException при ошибке записи файлов
@@ -43,7 +43,7 @@ public final class DataGenerator {
         Files.createDirectories(directory);
         try (Csv realty = new Csv(directory, "dim_realty"); Csv gauges = new Csv(directory, "dim_gauges");
              Csv tariffs = new Csv(directory, "dim_tariffs"); Csv users = new Csv(directory, "dim_users");
-             Csv bindings = new Csv(directory, "fact_gauge_bindings"); Csv readings = new Csv(directory, "fact_meter_readings");
+             Csv bindings = new Csv(directory, "fact_gauge_bindings");
              Csv invoices = new Csv(directory, "fact_invoice")) {
             String born = START + " 00:00:00";
             tariffs.row(1, "День–Ночь", 500, 250, born, "2024-11-01 00:00:00", born, born);
@@ -63,18 +63,13 @@ public final class DataGenerator {
                     bindings.row(id, id, born, -1, 1);
                     bindings.row(objects + id, id, REPLACEMENT + " 00:00:00", 1, 2);
                 }
-                int day = 0, night = 0, monthDay = 0, monthNight = 0;
+                int monthDay = 0, monthNight = 0;
                 for (LocalDate date = start; !date.isAfter(end); date = date.plusDays(1)) {
                     long index = ChronoUnit.DAYS.between(START, date);
-                    if (id <= replacements && date.equals(REPLACEMENT)) { day = 0; night = 0; }
-                    int dailyDay = 8 + (int) ((id + index) % 8);
-                    int dailyNight = 3 + (int) ((id + index) % 5);
-                    day += dailyDay; night += dailyNight;
+                    int dailyDay = dayConsumption(id, index);
+                    int dailyNight = nightConsumption(id, index);
                     monthDay += dailyDay; monthNight += dailyNight;
                     int gauge = id <= replacements && !date.isBefore(REPLACEMENT) ? objects + id : id;
-                    boolean corrected = (id + index) % 100 < 3;
-                    readings.row(id, id, 1, gauge, date, corrected ? day - 1 : day, night, date + " 12:00:00");
-                    if (corrected) readings.row(id, id, 1, gauge, date, day, night, date + " 12:00:01");
                     if (date.getDayOfMonth() == date.lengthOfMonth()) {
                         int dayPrice = date.isBefore(LocalDate.of(2024, 11, 1)) ? 500 : 620;
                         int nightPrice = dayPrice / 2;
@@ -85,10 +80,27 @@ public final class DataGenerator {
                     }
                 }
             }
-            System.out.printf("Generated %d objects, %d days, %d readings (%d corrections), %d invoices%n",
-                    objects, ChronoUnit.DAYS.between(start, end) + 1, readings.count, readings.count - objects * (ChronoUnit.DAYS.between(start, end) + 1), invoices.count);
+            System.out.printf("Generated %d objects, %d invoices%n", objects, invoices.count);
         }
     }
+
+    /**
+     * Вычисляет дневное потребление для счёта и показаний счётчика.
+     *
+     * @param id идентификатор объекта недвижимости
+     * @param index число дней с даты {@link #START}, начиная с нуля
+     * @return расход электроэнергии в кВт·ч
+     */
+    static int dayConsumption(long id, long index) { return 8 + (int) ((id + index) % 8); }
+
+    /**
+     * Вычисляет ночное потребление для счёта и показаний счётчика.
+     *
+     * @param id идентификатор объекта недвижимости
+     * @param index число дней с даты {@link #START}, начиная с нуля
+     * @return расход электроэнергии в кВт·ч
+     */
+    static int nightConsumption(long id, long index) { return 3 + (int) ((id + index) % 5); }
 
     /**
      * Записывает CSV в UTF-8 без заголовков: числа без кавычек, остальные значения в кавычках с удвоением

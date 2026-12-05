@@ -7,7 +7,7 @@
 
 Backend-сервис вымышленной ЖКХ-компании для практики по курсу «Архитектура систем обработки больших данных».
 
-На текущий момент реализованы требования лабораторной работы №1: схема данных «звезда», загрузка CSV и HTTP-сценарии для собственников, объектов недвижимости, показаний, тарифов, счетов и установки счётчиков. 
+Сервис работает с кластером ClickHouse. Показания и платежи поступают через Kafka, справочники и счета загружаются из CSV.
 
 ## Содержание
 
@@ -30,10 +30,9 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 ## Архитектура
 
 ```text
-Клиент ──HTTP/JSON──> Spring Boot API ──HTTP/SQL──> ClickHouse
-                              ▲
-                              │ CSV
-                      Java-генератор
+Клиент → Spring Boot API → Distributed → 3 шарда × 2 реплики
+Java-генератор → CSV → Distributed → справочники, привязки и счета
+Java-продюсер → Kafka → представления на ch1/ch3/ch5 → локальные факты → вторые реплики
 ```
 
 `ApiController` принимает HTTP-запросы, `Input` проверяет параметры и JSON, `EnergosbytService` реализует сценарии и правила SCD. `ClickHouse` передаёт параметризованные запросы по HTTP. `ApiErrors` возвращает ошибки в едином JSON-формате. Java-генератор потоково создаёт CSV; команды подготовки схемы и загрузки используют тот же исполняемый JAR, что и API.
@@ -49,13 +48,14 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 
 | Таблица | Назначение | Движок | Сортировочный ключ | Партиционирование |
 | --- | --- | --- | --- | --- |
-| `dim_realty` | Объекты недвижимости | `MergeTree` | `id` | Нет |
-| `dim_gauges` | Счётчики | `MergeTree` | `id` | Нет |
-| `dim_tariffs` | Тарифы, SCD 2 | `ReplacingMergeTree(updated_at)` | `(id, valid_from)` | Нет |
-| `dim_users` | Собственники, SCD 1 и SCD 3 | `ReplacingMergeTree(updated_at)` | `id` | Нет |
-| `fact_gauge_bindings` | Установки и отмены счётчиков | `VersionedCollapsingMergeTree(sign, version)` | `(realty_id, gauge_id)` | Нет |
-| `fact_meter_readings` | Ежедневные показания | `ReplacingMergeTree(created_at)` | `(realty_id, reading_date)` | По месяцу показания |
-| `fact_invoice` | Счета | `MergeTree` | `(realty_id, created_at)` | По месяцу выставления |
+| `dim_realty` | Объекты недвижимости | `ReplicatedMergeTree` | `id` | Нет |
+| `dim_gauges` | Счётчики | `ReplicatedMergeTree` | `id` | Нет |
+| `dim_tariffs` | Тарифы, SCD 2 | `ReplicatedReplacingMergeTree(updated_at)` | `(id, valid_from)` | Нет |
+| `dim_users` | Собственники, SCD 1 и SCD 3 | `ReplicatedReplacingMergeTree(updated_at)` | `id` | Нет |
+| `fact_gauge_bindings` | Установки и отмены счётчиков | `ReplicatedVersionedCollapsingMergeTree(sign, version)` | `(realty_id, gauge_id)` | Нет |
+| `fact_meter_readings` | Ежедневные показания | `ReplicatedReplacingMergeTree(created_at)` | `(realty_id, reading_date)` | По месяцу показания |
+| `fact_invoice` | Счета | `ReplicatedMergeTree` | `(realty_id, created_at)` | По месяцу выставления |
+| `fact_payments` | Платежи | `ReplicatedMergeTree` | `(realty_id, created_at)` | По месяцу срока оплаты |
 
 ### Обоснование ключей и партиционирования
 
@@ -68,6 +68,8 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 
 `ReplacingMergeTree` и `VersionedCollapsingMergeTree` выполняют слияния в фоне. В запросах, которым нужна актуальная версия, применяется `FINAL`; корректность API не зависит от предварительного `OPTIMIZE TABLE ... FINAL`. Для обычных таблиц `MergeTree` замещения строк нет.
 
+Для всех фактов ключ Distributed равен `(realty_id - 1) % 3`. Счета, платежи и версии показаний объекта попадают на один шард. Для измерений применяется `(id - 1) % 3`, чтобы распределить объекты равномерно и хранить версии сущности вместе. У платежей сортировка по объекту и времени поддерживает выдачу последних платежей. Партиция по сроку оплаты объединяет платежи по месяцу счёта, включая позднюю оплату.
+
 ### Генерируемые данные
 
 `make gen` записывает в `data/` CSV в UTF-8 без заголовков. Генератор детерминирован и создаёт строки потоково.
@@ -79,7 +81,6 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 | `dim_users` | 1 000 собственников |
 | `dim_tariffs` | Три версии тарифа: с 2023-11-01, 2024-11-01 и 2026-11-01; последняя действует до 2099-01-01 |
 | `fact_gauge_bindings` | 1 200 исходных строк; после схлопывания остаётся 1 000 активных установок, 100 из них — версии 2 |
-| `fact_meter_readings` | Показания 1 000 объектов за каждый день с 2023-11-01 по 2026-10-31; 3% дат дополнены корректировкой |
 | `fact_invoice` | По 36 счетов на объект; срок оплаты — 10-е число следующего месяца |
 
 Первые 100 объектов получают новый счётчик 2025-05-01. Его накопительные показания начинаются заново, но месячное потребление учитывает показания до и после замены. Цена счёта рассчитывается по тарифу на дату выставления.
@@ -94,13 +95,13 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 | `GET` | `/users/{id}` | Получить собственника |
 | `PATCH` | `/users/{id}` | Изменить `fio` и/или `phone`; ответ `204` |
 | `GET` | `/realty/{id}` | Получить объект недвижимости |
-| `POST` | `/realty/{id}/readings` | Передать или скорректировать показание; ответ `201` |
+| `GET` | `/realty/{id}/payments?limit=10&offset=0` | Платежи от новых к старым, count по всем платежам объекта |
 | `GET` | `/realty/{id}/readings?date_from=...&date_to=...` | Получить актуальные показания за включительный период |
 | `GET` | `/realty/{id}/invoices?limit=10&offset=0` | Получить страницу счетов; сортировка по дате убыванию |
 | `GET` | `/tariffs?date=2026-11-01` | Получить версию тарифа, действовавшую на дату |
 | `POST` | `/realty/{id}/gauges` | Установить или заменить счётчик; ответ `201` |
 
-В запросе показаний обязательны `user_id`, `gauge_id`, `tariff_id`, `reading_date`, `day_kw` и `night_kw`. Значения показаний должны быть целыми неотрицательными числами. При повторной передаче за одну дату старая строка сохраняется, а новая получает более поздний `created_at`.
+Продюсер читает счета через `fact_invoice_dist`. Для каждого счётчика он накапливает дневной и ночной расход. Показания и платежи одного объекта отправляются в топики с одинаковым номером шарда.
 
 В запросе изменения собственника поля `fio` и `phone` необязательны, но хотя бы одно нужно указать. При смене телефона прежний текущий телефон становится `phone_prev`. При замене счётчика активная установка аннулируется, затем добавляется новая с увеличенной версией.
 
@@ -109,13 +110,11 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 ### Пример запроса
 
 ```bash
-curl -i http://localhost:8080/ping
+curl -i http://localhost:8081/ping
 
-curl -X POST http://localhost:8080/realty/1/readings \
-  -H 'Content-Type: application/json' \
-  -d '{"user_id":1,"gauge_id":1001,"tariff_id":1,"reading_date":"2026-10-01","day_kw":1250,"night_kw":300}'
+curl 'http://localhost:8081/realty/1/payments?limit=2'
 
-curl 'http://localhost:8080/realty/1/readings?date_from=2026-10-01&date_to=2026-10-31'
+curl 'http://localhost:8081/realty/1/readings?date_from=2026-10-01&date_to=2026-10-31'
 ```
 
 Postman-коллекция со всеми эндпоинтами находится в [`api/Energosbyt.postman_collection.json`](api/Energosbyt.postman_collection.json). Порядок импорта и примеры PowerShell описаны в [`api/README.md`](api/README.md).
@@ -129,7 +128,7 @@ Postman-коллекция со всеми эндпоинтами находит
 Команда для подключения к ClickHouse:
 
 ```bash
-docker compose --env-file .env.local exec clickhouse sh -c 'clickhouse-client --port "$CLICKHOUSE_PORT" --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --database "$CLICKHOUSE_DATABASE"'
+docker compose --env-file .env.local exec energosbyt_ch1 sh -c 'clickhouse-client --port "$CLICKHOUSE_PORT" --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --database "$CLICKHOUSE_DATABASE"'
 ```
 
 **SCD 1 — ФИО.** При передаче `PATCH /users/1` с `{"fio":"Петрова Анна Сергеевна"}` сервис синхронно меняет ФИО во всех доступных версиях собственника и добавляет актуальное состояние новой строкой. Последующий `GET /users/1` возвращает новое ФИО. Версионная колонка `updated_at` не меняется мутацией: для неё вычисляется новая версия при вставке.
@@ -137,21 +136,21 @@ docker compose --env-file .env.local exec clickhouse sh -c 'clickhouse-client --
 SQL изменения ФИО, используемый сервисом, с подставленными значениями:
 
 ```sql
-ALTER TABLE dim_users UPDATE fio='Петрова Анна Сергеевна'
+ALTER TABLE dim_users ON CLUSTER energosbyt UPDATE fio='Петрова Анна Сергеевна'
 WHERE id=1 SETTINGS mutations_sync=2;
 ```
 
 После завершения HTTP-запроса новая версия содержит новое ФИО; проверка без `FINAL` подтверждает, что прежнее ФИО отсутствует во всех доступных строках собственника:
 
 ```sql
-SELECT id, fio FROM dim_users WHERE id=1;
-SELECT count() FROM dim_users WHERE id=1 AND fio='Собственник 1'; -- 0
+SELECT id, fio FROM dim_users_dist WHERE id=1;
+SELECT count() FROM dim_users_dist WHERE id=1 AND fio='Собственник 1'; -- 0
 ```
 
 **SCD 3 — телефон.** Рассмотрим два последовательных запроса `PATCH /users/1`: сначала с `{"phone":"+79111111111"}`, затем с `{"phone":"+79222222222"}`. При каждом изменении сервис читает актуальную строку через `FINAL`, переносит её `phone` в `phone_prev` и вставляет новую строку с более поздним `updated_at`, сохраняя исходный `created_at`. При повторной передаче того же телефона `phone_prev` не меняется.
 
 ```sql
-SELECT id, phone, phone_prev FROM dim_users FINAL WHERE id=1;
+SELECT id, phone, phone_prev FROM dim_users_dist FINAL WHERE id=1;
 -- phone = +79222222222, phone_prev = +79111111111
 ```
 
@@ -161,7 +160,7 @@ SELECT id, phone, phone_prev FROM dim_users FINAL WHERE id=1;
 
 ```sql
 SELECT id, price_day_kwph, price_night_kwph, valid_from, valid_to
-FROM dim_tariffs FINAL WHERE id=1 ORDER BY valid_from;
+FROM dim_tariffs_dist FINAL WHERE id=1 ORDER BY valid_from;
 ```
 
 Сумма исторического счёта проверяется по тарифу, действовавшему в дату выставления:
@@ -169,8 +168,8 @@ FROM dim_tariffs FINAL WHERE id=1 ORDER BY valid_from;
 ```sql
 SELECT i.created_at, i.price,
        i.day_kw*t.price_day_kwph + i.night_kw*t.price_night_kwph AS recalculated
-FROM fact_invoice i
-INNER JOIN (SELECT * FROM dim_tariffs FINAL) t ON i.tariff_id=t.id
+FROM fact_invoice_dist i
+GLOBAL INNER JOIN (SELECT * FROM dim_tariffs_dist FINAL) t ON i.tariff_id=t.id
 WHERE i.realty_id=1 AND i.created_at>=t.valid_from AND i.created_at<t.valid_to
 ORDER BY i.created_at;
 ```
@@ -179,10 +178,10 @@ ORDER BY i.created_at;
 
 **Корректировка показаний.** Запрос с `FINAL` возвращает последнюю версию за дату:
 
-Рассмотрим повторную передачу показания из примера POST в разделе API за `2026-10-01`: в первом запросе `day_kw=1250`, во втором — `day_kw=1260`. Сервис вставляет новую строку с тем же ключом и `created_at` позже предыдущего; старую строку явно не удаляет. GET за эту дату и SQL ниже возвращают одну строку с `day_kw=1260` и `night_kw=300`, независимо от фоновых слияний.
+Повторное сообщение в топике того же шарда содержит тот же объект и дату, исправленное значение и более поздний `created_at`. GET за эту дату и запрос с `FINAL` выбирают исправленное значение.
 
 ```sql
-SELECT * FROM fact_meter_readings FINAL
+SELECT * FROM fact_meter_readings_dist FINAL
 WHERE realty_id=1 AND reading_date='2026-10-01';
 ```
 
@@ -191,7 +190,7 @@ WHERE realty_id=1 AND reading_date='2026-10-01';
 При передаче `POST /realty/1/gauges` с `{"gauge_id":1100}` сервис одним INSERT добавляет отмену прежней установки со `sign=-1`, исходными ключом, `created_at` и `version`, затем новую установку со `sign=1` и увеличенной версией. При отсутствии активной установки первая версия равна 1.
 
 ```sql
-SELECT * FROM fact_gauge_bindings FINAL WHERE realty_id=1;
+SELECT * FROM fact_gauge_bindings_dist FINAL WHERE realty_id=1;
 ```
 
 В результате остаётся строка `gauge_id=1100`, `sign=1`. Для объекта №1 после первой загрузки данных новая версия равна 3: замена версии 2 уже сгенерирована. После повторных установок версия будет выше. Исходная установка и её отмена схлопываются; отдельной строки `sign=-1` после `FINAL` не требуется.
@@ -201,17 +200,17 @@ SELECT * FROM fact_gauge_bindings FINAL WHERE realty_id=1;
 В примере используется `id=90000`, отсутствующий в данных генератора. Если такая запись уже существует, для примера потребуется другой свободный идентификатор. Сначала добавим запись с лишним нулём в площади и прочитаем её, затем удалим строку:
 
 ```sql
-INSERT INTO dim_realty VALUES (90000,'Ошибочная запись',5000,'nrcp','',0,1,1,now());
-SELECT id, square FROM dim_realty WHERE id=90000; -- square = 5000
-ALTER TABLE dim_realty DELETE WHERE id=90000 SETTINGS mutations_sync=2;
-SELECT count() FROM dim_realty WHERE id=90000; -- 0
+INSERT INTO dim_realty_dist VALUES (90000,'Ошибочная запись',5000,'nrcp','',0,1,1,now());
+SELECT id, square FROM dim_realty_dist WHERE id=90000; -- square = 5000
+ALTER TABLE dim_realty ON CLUSTER energosbyt DELETE WHERE id=90000 SETTINGS mutations_sync=2;
+SELECT count() FROM dim_realty_dist WHERE id=90000; -- 0
 ```
 
 `mutations_sync=2` ожидает завершения мутации, поэтому нулевое количество строк можно проверять сразу после DELETE.
 
 ## Запуск
 
-Необходимы Docker Engine или Docker Desktop с Docker Compose 2.20 или новее и GNU Make. Java и Maven на хосте устанавливать не нужно: приложение и команды работы с данными запускаются в контейнерах. В Windows команды Makefile выполняются из Linux/WSL с доступом к Docker Desktop.
+Необходимы Docker Engine или Docker Desktop с Docker Compose 2.20 или новее и GNU Make. Java и Maven на хосте устанавливать не нужно: приложение и команды работы с данными запускаются в контейнерах. В Windows команды Makefile выполняются из WSL с доступом к Docker Desktop. Для проекта на диске Windows Make использует `docker.exe`, чтобы напрямую монтировать `volume/`. При очистке на NTFS брокер останавливается, после чего удаляется его журнал вместе со смещениями. Эта процедура рассчитана на выделенный брокер проекта.
 
 `docker-compose.yml` подключает определения сервисов из `compose.services.yml` через `include` и загружает `.env.local` для подстановки переменных. Поэтому команды `docker compose logs` и `docker compose down` работают без дополнительного `--env-file`; настройки по-прежнему хранятся только в `.env.local`.
 
@@ -220,7 +219,8 @@ SELECT count() FROM dim_realty WHERE id=90000; -- 0
 ```bash
 make run
 make setup
-curl -i http://localhost:8080/ping
+make streamer-start
+curl -i http://localhost:8081/ping
 make services
 ```
 
@@ -230,13 +230,56 @@ make services
 | `make stop` | Остановить контейнеры; локальное хранилище `volume/` сохраняется |
 | `make gen` | Создать CSV в `data/` |
 | `make load` | Загрузить CSV в пустые таблицы |
-| `make setup` | Последовательно создать схему, сгенерировать и загрузить данные |
-| `make teardown` | Удалить семь таблиц проекта вместе с данными в них |
+| `make setup` | Создать схему ClickHouse, топики Kafka и таблицы с материализованными представлениями для чтения из Kafka, затем сгенерировать и загрузить CSV |
+| `make teardown` | Остановить продюсер, удалить учебную базу кластера, группы потребителей и топики |
+| `make schema` / `make kafka-schema` | Создать реплицируемые таблицы и обёртки / подключить Kafka на первых репликах |
+| `make streamer-start` / `make streamer-stop` | Запустить фоновую публикацию / остановить её |
 | `make test` | Собрать Java-образ и выполнить модульные тесты Maven |
 
 `make teardown` удаляет учебные таблицы ClickHouse, но сохраняет файлы CSV и папку хранилища. После очистки повторите `make setup`. Загрузчик заранее проверяет CSV и состояние таблиц; если таблицы непустые, загрузка прекращается до первого `INSERT`, чтобы предотвратить дубли.
 
-Загрузка выполняется через HTTP с `INSERT INTO <таблица> FORMAT CSV`: Java-клиент передаёт файл потоком без загрузки целого датасета в память. После частично выполненной загрузки сначала требуется `make teardown`, затем `make setup`. Повторный `load` не продолжает частичную загрузку автоматически; иначе в таблице установок могли бы повториться отменяющие строки.
+Загрузка выполняется через HTTP с `INSERT INTO <таблица> FORMAT CSV`: Java-клиент передаёт файл потоком без загрузки целого датасета в память. Для CSV и изменений через Java API подтверждение INSERT ожидает обе реплики соответствующего шарда. Следующее чтение может попасть на любую из них. Представления Kafka используют обычную асинхронную репликацию, поэтому поток продолжает поступать при остановке второй реплики. После частично выполненной загрузки сначала требуется `make teardown`, затем `make setup`. Повторный `load` не продолжает частичную загрузку автоматически; иначе в таблице установок могли бы повториться отменяющие строки.
+
+### Поток, репликация и мониторинг
+
+При повторном запуске после `make teardown` команда `make setup` завершилась за 46,7 с и загрузила 36 000 счетов. Полная публикация заняла 31,1 с. После `make streamer-stop` команда `docker compose exec energosbyt_kafka kafka-consumer-groups --bootstrap-server localhost:9092 --all-groups --describe` показала нулевое отставание всех шести групп потребителей Kafka. Продюсер начинает с ноября 2023 года и заканчивает октябрём 2026 года. Для повторной полной публикации выполняется цикл `make teardown` → `make setup`: повторное воспроизведение потока в заполненную базу повторит платежи. Kafka UI доступен на порту 8080, Prometheus на 9090, дашборд «ЭнергоСбыт» в Grafana на 3000. Доступы и внешние порты заданы в `.env.local`.
+
+Следующие запросы выполняются в базе `energosbyt`. После полного прогона первое чтение вернуло по 366 064 строки на ch1 и ch2 (334 объекта), по 364 968 строк на остальных четырёх узлах (по 333 объекта на шард). Второй запрос вернул 8 008 934 000 оплаченных копеек при начислении 8 898 400 000. Для графика используется месяц выставления счёта: платежи привязываются по сроку оплаты, который приходится на следующий месяц.
+
+```sql
+SELECT hostName(), count(), uniqExact(realty_id)
+FROM clusterAllReplicas('energosbyt', energosbyt.fact_meter_readings) FINAL
+GROUP BY hostName() ORDER BY hostName();
+
+SELECT sum(price) AS paid, (SELECT sum(price) FROM fact_invoice_dist) AS charged
+FROM fact_payments_dist;
+
+SELECT realty_id, invoice_deadline, count() AS parts
+FROM fact_payments_dist GROUP BY realty_id, invoice_deadline HAVING parts > 1 LIMIT 5;
+```
+
+Для проверки отказа второй реплики после полного прогона использовалось показание объекта 1 за 31 октября. При остановленной ch2 исправление было доступно в GET с `day_kw=6317`. После запуска ch2 и отправки следующей версии обе реплики вернули `day_kw=6318` и `created_at=2026-10-31 22:00:00`. На шардах 2 и 3 строк для этого объекта нет.
+
+```bash
+docker compose stop energosbyt_ch2
+publish() {
+  docker compose exec -T energosbyt_kafka kafka-console-producer --bootstrap-server localhost:9092 --topic gauges_shard1
+}
+echo '{"realty_id":1,"user_id":1,"tariff_id":1,"gauge_id":1001,"reading_date":"2026-10-31","day_kw":6317,"night_kw":2745,"created_at":"2026-10-31 21:00:00"}' | publish
+curl 'http://localhost:8081/realty/1/readings?date_from=2026-10-31&date_to=2026-10-31'
+docker compose up -d --wait energosbyt_ch2
+echo '{"realty_id":1,"user_id":1,"tariff_id":1,"gauge_id":1001,"reading_date":"2026-10-31","day_kw":6318,"night_kw":2745,"created_at":"2026-10-31 22:00:00"}' | publish
+```
+
+После вычитки второго сообщения результат проверяется по всем репликам.
+
+```sql
+SELECT hostName(), day_kw, created_at
+FROM clusterAllReplicas('energosbyt', energosbyt.fact_meter_readings) FINAL
+WHERE realty_id=1 AND reading_date='2026-10-31' ORDER BY hostName();
+```
+
+Prometheus собирает метрики шести узлов ClickHouse, трёх Keeper и экспортера Kafka. Grafana читает бизнес-метрики через Distributed. Для месячного расхода из последних накопительных показаний каждого прибора вычитается последнее значение предыдущего месяца. При замене счётчика отсчёт нового прибора начинается с нуля. На полном наборе панель потребления вернула 36 месяцев, в ноябре 2023 года — 495 000 кВт·ч.
 
 ## Конфигурация
 
@@ -244,7 +287,7 @@ make services
 
 | Переменная | Назначение | Значение по умолчанию |
 | --- | --- | --- |
-| `APP_PORT` | Порт HTTP API | `8080` |
+| `APP_PORT` | Порт HTTP API | `8081` |
 | `CLICKHOUSE_HOST` | Хост ClickHouse для обращений с компьютера | `localhost` |
 | `CLICKHOUSE_PORT` | Нативный порт ClickHouse | `9000` |
 | `CLICKHOUSE_HTTP_PORT` | HTTP-порт ClickHouse | `8123` |
@@ -256,7 +299,7 @@ make services
 | `JAVA_IMAGE` | Образ Java runtime | `eclipse-temurin:21-jre` |
 | `TZ` | Часовой пояс контейнеров | `UTC` |
 
-Из контейнера приложения ClickHouse доступен по имени сервиса `clickhouse`. Данные ClickHouse хранятся в `volume/`; CSV-датасеты — в `data/`. Эти каталоги исключены из Git.
+Из контейнера приложения ClickHouse доступен по сетевому имени `ch1`. Данные ClickHouse хранятся в `volume/`; CSV-датасеты — в `data/`. Эти каталоги исключены из Git.
 
 ## Структура проекта
 
@@ -265,6 +308,10 @@ api/
   Energosbyt.postman_collection.json  # Запросы API и примеры ответов
   README.md                          # Инструкция по работе с коллекцией
 infra/
+  grafana/                           # Источники данных и дашборд ЭнергоСбыта
+  prometheus.yml                     # Цели сбора метрик
+  keeper.xml                         # Кворум Keeper
+  remote-servers.xml                 # Топология и макросы узлов
   ports.xml                          # Порты и часовой пояс ClickHouse
 src/main/java/ru/energosbyt/
   Application.java                   # Точка входа приложения и CLI-команд
@@ -273,10 +320,12 @@ src/main/java/ru/energosbyt/
   ApiException.java                  # Ожидаемые ошибки API
   ClickHouse.java                    # HTTP-клиент базы данных
   DataGenerator.java                 # Генерация тестовых данных в CSV
+  Streamer.java                      # Публикация двух потоков в Kafka
   DataTools.java                     # Создание схемы, загрузка и очистка данных
   EnergosbytService.java             # Сценарии работы с данными и SCD
   Input.java                         # Проверка входных данных
 src/main/resources/
+  kafka.sql                          # Локальные Kafka-таблицы и представления
   schema.sql                         # Определения базы и таблиц
 src/test/java/ru/energosbyt/
   DataGeneratorTest.java             # Тесты генератора и расчёта счетов
@@ -294,9 +343,9 @@ Java-классы и методы документируются русскоя�
 
 ## Тестирование
 
-Модульные тесты запускаются при сборке приложения (`make run` или `make test`). `InputTest` проверяет валидацию чисел, идентификаторов, дат и пагинации. `DataGeneratorTest` проверяет воспроизводимость CSV, корректировки показаний, сроки оплаты счетов и замену счётчика.
+Модульные тесты запускаются при сборке приложения (`make run` или `make test`). `InputTest` проверяет валидацию чисел, идентификаторов, дат и пагинации. `DataGeneratorTest` проверяет воспроизводимость CSV, сроки оплаты счетов и замену счётчика.
 
-`LiveScdTest` проверяет интеграцию с настоящим ClickHouse и API: объёмы загруженных данных, расчёты счетов, работу SCD и ответы на корректные и ошибочные запросы. Для его запуска API и ClickHouse должны быть запущены, а схема и данные подготовлены. Тест включает собственный набор записей с идентификаторами `90001` и `90002` и удаляет его после проверки.
+`LiveScdTest` проверяет интеграцию с настоящим ClickHouse и API: объёмы загруженных данных, расчёты счетов, работу SCD и ответы на корректные и ошибочные запросы. Для его запуска API и ClickHouse должны быть запущены, а продюсер должен завершить полный период и Kafka-группы вычитать сообщения. Тест включает собственный набор записей с идентификаторами `90001` и `90002` и удаляет его после проверки.
 
 ```bash
 docker build --target build \
@@ -305,9 +354,9 @@ docker build --target build \
   -t abds-lab-checks:local .
 
 docker run --rm --network abds-lab_default --env-file .env.local \
-  -e CLICKHOUSE_HOST=clickhouse \
+  -e CLICKHOUSE_HOST=ch1 \
   -e LAB_INTEGRATION_TEST=true \
-  -e APP_BASE_URL=http://app:8080 \
+  -e APP_BASE_URL=http://app:8081 \
   abds-lab-checks:local mvn -B -ntp -Dtest=LiveScdTest test
 ```
 
@@ -315,6 +364,7 @@ docker run --rm --network abds-lab_default --env-file .env.local \
 
 ## Материалы курса
 
+- [Условие лабораторной работы №2](https://github.com/sitnikovik/abds/blob/master/lab/02/README.md)
 - [Условие лабораторной работы №1](https://github.com/sitnikovik/abds/blob/master/lab/01/README.md)
 - [Шаблон репозитория и правила контрибьюции](https://github.com/sitnikovik/abds-template)
 - [Документация курса ABDS](https://github.com/sitnikovik/abds)

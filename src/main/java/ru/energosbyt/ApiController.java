@@ -52,17 +52,6 @@ public class ApiController {
     @GetMapping("/realty/{id}")
     public JsonNode realty(@PathVariable String id) { return service.realty(Input.id(id)); }
     /**
-     * Принимает показание или корректировку за дату.
-     *
-     * @param id идентификатор объекта
-     * @param body дата, накопительные показания и идентификаторы собственника, счётчика и тарифа
-     * @return статус 201 с пустым телом
-     */
-    @PostMapping("/realty/{id}/readings")
-    public ResponseEntity<Void> addReading(@PathVariable String id, @RequestBody JsonNode body) {
-        service.addReading(Input.id(id), body); return ResponseEntity.status(201).build();
-    }
-    /**
      * Возвращает по одному актуальному показанию на дату; обе границы периода включены.
      *
      * @param id идентификатор объекта
@@ -87,6 +76,20 @@ public class ApiController {
     public Map<String, Object> invoices(@PathVariable String id, @RequestParam(defaultValue="10") String limit,
                                       @RequestParam(defaultValue="0") String offset) {
         return service.invoices(Input.id(id), limit, offset);
+    }
+    /**
+     * Возвращает платежи объекта в порядке убывания даты.
+     *
+     * @param id идентификатор объекта недвижимости
+     * @param limit максимальное число платежей на странице
+     * @param offset количество пропускаемых платежей
+     * @return страница {@code payments} и общее число платежей объекта в {@code count}
+     * @throws ApiException если параметры некорректны или объект отсутствует
+     */
+    @GetMapping("/realty/{id}/payments")
+    public Map<String, Object> payments(@PathVariable String id, @RequestParam(defaultValue="10") String limit,
+                                        @RequestParam(defaultValue="0") String offset) {
+        return service.payments(Input.id(id), limit, offset);
     }
     /**
      * Возвращает тариф, интервал действия которого включает указанную дату.

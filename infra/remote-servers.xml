@@ -1,0 +1,51 @@
+<clickhouse>
+  <!-- Одна запись на шард: вторую копию создаёт реплицируемый движок. -->
+  <remote_servers>
+    <energosbyt>
+      <shard>
+        <internal_replication>true</internal_replication>
+        <replica>
+          <host>energosbyt_ch1</host><port from_env="CLICKHOUSE_PORT"/>
+          <user from_env="CLICKHOUSE_USER"/><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+        <replica>
+          <host>energosbyt_ch2</host><port from_env="CLICKHOUSE_PORT"/>
+          <user from_env="CLICKHOUSE_USER"/><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+      </shard>
+      <shard>
+        <internal_replication>true</internal_replication>
+        <replica>
+          <host>energosbyt_ch3</host><port from_env="CLICKHOUSE_PORT"/>
+          <user from_env="CLICKHOUSE_USER"/><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+        <replica>
+          <host>energosbyt_ch4</host><port from_env="CLICKHOUSE_PORT"/>
+          <user from_env="CLICKHOUSE_USER"/><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+      </shard>
+      <shard>
+        <internal_replication>true</internal_replication>
+        <replica>
+          <host>energosbyt_ch5</host><port from_env="CLICKHOUSE_PORT"/>
+          <user from_env="CLICKHOUSE_USER"/><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+        <replica>
+          <host>energosbyt_ch6</host><port from_env="CLICKHOUSE_PORT"/>
+          <user from_env="CLICKHOUSE_USER"/><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+      </shard>
+    </energosbyt>
+  </remote_servers>
+  <zookeeper>
+    <node><host>energosbyt_keeper1</host><port>9181</port></node>
+    <node><host>energosbyt_keeper2</host><port>9181</port></node>
+    <node><host>energosbyt_keeper3</host><port>9181</port></node>
+  </zookeeper>
+  <macros><shard from_env="SHARD"/><replica from_env="REPLICA"/></macros>
+  <prometheus><endpoint>/metrics</endpoint><port>9363</port><metrics>true</metrics><asynchronous_metrics>true</asynchronous_metrics><events>true</events></prometheus>
+  <max_thread_pool_size>256</max_thread_pool_size>
+  <background_schedule_pool_size>16</background_schedule_pool_size>
+  <mark_cache_size>33554432</mark_cache_size>
+  <logger><level>warning</level></logger>
+</clickhouse>
