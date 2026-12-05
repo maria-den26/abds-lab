@@ -37,6 +37,7 @@ services:
     <<: *keeper
     hostname: energosbyt_keeper1
     environment:
+      CLICKHOUSE_DATA_DIR: /var/lib/clickhouse-keeper
       KEEPER_ID: "1"
     volumes:
       - ./infra/keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
@@ -45,6 +46,7 @@ services:
     <<: *keeper
     hostname: energosbyt_keeper2
     environment:
+      CLICKHOUSE_DATA_DIR: /var/lib/clickhouse-keeper
       KEEPER_ID: "2"
     volumes:
       - ./infra/keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
@@ -53,6 +55,7 @@ services:
     <<: *keeper
     hostname: energosbyt_keeper3
     environment:
+      CLICKHOUSE_DATA_DIR: /var/lib/clickhouse-keeper
       KEEPER_ID: "3"
     volumes:
       - ./infra/keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
