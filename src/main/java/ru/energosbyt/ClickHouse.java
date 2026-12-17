@@ -97,7 +97,8 @@ public class ClickHouse {
 
     /**
      * Передаёт параметры отдельно от SQL и проверяет HTTP-статус ответа. При прерывании восстанавливает флаг
-     * прерывания потока.
+     * прерывания потока. При вставке ожидает подтверждения обеих реплик шарда, поскольку следующий
+     * запрос через Distributed может прочитать данные с любой из них.
      *
      * @param sql текст запроса
      * @param params значения параметров
@@ -109,6 +110,7 @@ public class ClickHouse {
     private String send(String sql, Map<String, ?> params, boolean system, Path csv) {
         StringBuilder query = new StringBuilder("database=").append(encode(system ? "default" : database))
                 .append("&wait_end_of_query=1&output_format_json_quote_64bit_integers=0");
+        if (sql.startsWith("INSERT INTO ")) query.append("&insert_distributed_sync=1&insert_quorum=2");
         params.forEach((key, value) -> query.append("&param_").append(encode(key)).append('=').append(encode(String.valueOf(value))));
         try {
             HttpRequest.BodyPublisher body = HttpRequest.BodyPublishers.ofString(sql);
