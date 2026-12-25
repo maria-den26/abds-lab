@@ -55,3 +55,16 @@ else
 endif
 test:
 	$(COMPOSE) build app
+
+.PHONY: airflow-wait demo-orphan demo-fix
+airflow-wait:
+	@port=$$(sed -n 's/^AIRFLOW_PORT=//p' .env.local | tr -d '\r'); \
+	for attempt in $$(seq 1 60); do \
+	  if curl -fsS "http://localhost:$$port/api/v2/monitor/health" >/dev/null 2>&1; then \
+	    echo "Airflow готов: http://localhost:$$port"; exit 0; \
+	  fi; \
+	  sleep 5; \
+	done; echo "Airflow не готов через 5 минут" >&2; exit 1
+
+demo-orphan demo-fix:
+	$(COMPOSE) exec -T energosbyt_ch1 sh -c 'clickhouse-client --port "$$CLICKHOUSE_PORT" --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --database "$$CLICKHOUSE_DATABASE"' < infra/$@.sql
