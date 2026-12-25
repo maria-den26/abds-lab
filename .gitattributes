@@ -1,2 +1,3 @@
 infra/*.sh text eol=lf
 Makefile text eol=lf
+infra/airflow/*.sh text eol=lf

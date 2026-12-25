@@ -4,6 +4,7 @@
 ![Java 21](https://img.shields.io/badge/Java-21-orange?logo=openjdk&logoColor=white)
 ![Maven](https://img.shields.io/badge/Maven-3.9-C71A36?logo=apachemaven&logoColor=white)
 ![ClickHouse](https://img.shields.io/badge/ClickHouse-26.7-yellow)
+![Airflow](https://img.shields.io/badge/Apache_Airflow-3.1.0-blue)
 
 Backend-сервис вымышленной ЖКХ-компании для практики по курсу «Архитектура систем обработки больших данных».
 
@@ -16,6 +17,7 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 - [Модель данных](#модель-данных)
 - [HTTP API](#http-api)
 - [Запуск](#запуск)
+- [Витрина собираемости платежей](#витрина-собираемости-платежей)
 - [Конфигурация](#конфигурация)
 - [Структура проекта](#структура-проекта)
 - [Тестирование](#тестирование)
@@ -33,6 +35,7 @@ Backend-сервис вымышленной ЖКХ-компании для пр�
 Клиент → Spring Boot API → Distributed → 3 шарда × 2 реплики
 Java-генератор → CSV → Distributed → справочники, привязки и счета
 Java-продюсер → Kafka → представления на ch1/ch3/ch5 → локальные факты → вторые реплики
+Airflow → счета, платежи и адреса → витрина месяца и карантин в ClickHouse
 ```
 
 `ApiController` принимает HTTP-запросы, `Input` проверяет параметры и JSON, `EnergosbytService` реализует сценарии и правила SCD. `ClickHouse` передаёт параметризованные запросы по HTTP. `ApiErrors` возвращает ошибки в едином JSON-формате. Java-генератор потоково создаёт CSV; команды подготовки схемы и загрузки используют тот же исполняемый JAR, что и API.
@@ -218,6 +221,7 @@ SELECT count() FROM dim_realty_dist WHERE id=90000; -- 0
 
 ```bash
 make run
+make airflow-wait
 make setup
 make streamer-start
 curl -i http://localhost:8081/ping
@@ -235,6 +239,9 @@ make services
 | `make schema` / `make kafka-schema` | Создать реплицируемые таблицы и обёртки / подключить Kafka на первых репликах |
 | `make streamer-start` / `make streamer-stop` | Запустить фоновую публикацию / остановить её |
 | `make test` | Собрать Java-образ и выполнить модульные тесты Maven |
+| `make airflow-wait` | Дождаться ответа API Airflow после миграций, до пяти минут |
+| `make demo-orphan` | Добавить платёж без счёта за ноябрь 2023 года |
+| `make demo-fix` | Удалить демонстрационный платёж из факта на всех репликах |
 
 `make teardown` удаляет учебные таблицы ClickHouse, но сохраняет файлы CSV и папку хранилища. После очистки повторите `make setup`. Загрузчик заранее проверяет CSV и состояние таблиц; если таблицы непустые, загрузка прекращается до первого `INSERT`, чтобы предотвратить дубли.
 
@@ -281,6 +288,62 @@ WHERE realty_id=1 AND reading_date='2026-10-31' ORDER BY hostName();
 
 Prometheus собирает метрики шести узлов ClickHouse, трёх Keeper и экспортера Kafka. Grafana читает бизнес-метрики через Distributed. Для месячного расхода из последних накопительных показаний каждого прибора вычитается последнее значение предыдущего месяца. При замене счётчика отсчёт нового прибора начинается с нуля. На полном наборе панель потребления вернула 36 месяцев, в ноябре 2023 года — 495 000 кВт·ч.
 
+## Витрина собираемости платежей
+
+Для первого запуска на пустой базе выполните `make run`, `make airflow-wait` и `make setup`. Если счета уже загружены в лабораторной №2, после запуска стека достаточно `make schema`. Повторная загрузка CSV не нужна.
+
+Откройте [Airflow](http://localhost:8082) с логином и паролем `admin` / `admin`. В разделе Dags снимите паузу с [energosbyt_billing](dags/energosbyt_billing.py) после подготовки схемы. В одном контейнере работают API, планировщик и процесс разбора DAG. При старте контейнер применяет миграции PostgreSQL и импортирует подключение `energosbyt_ch`. Метаданные хранятся в `volume/airflow-db/`, логи задач — в `volume/airflow/`.
+
+Планировщик закрывает месяц 11-го числа в 03:00 по Москве, на следующий день после срока оплаты. Месяц витрины определяется по началу интервала Airflow. Например, для запуска с логической датой 15 декабря 2023 года интервал начинается 11 ноября в 03:00 и заканчивается 11 декабря в 03:00. В него входят ноябрьские счета со сроком оплаты 10 декабря. Платёж относится к месяцу счёта по `invoice_deadline`, даже если деньги поступили позже.
+
+| Задача | Действие |
+| --- | --- |
+| `refresh_billing_month` | Удаляет партицию месяца на кластере и заново записывает начисления, оплаты, долг и адрес. Перед соединением суммирует платежи по паре `(realty_id, invoice_deadline)` |
+| `validate_billing` | Сверяет число строк и сумму начислений со счетами. При расхождении выбрасывает `AirflowException`. Передаёт суммы и число платежей без счёта через XCom |
+| `pick_path` | При наличии платежей без счёта выбирает `quarantine`, иначе выбирает `publish` |
+| `quarantine` / `publish` | Записывает платежи без счёта с отметкой времени в карантин или сообщает о публикации месяца в логе |
+| `summary` | Получает через XCom результат выполненной ветки и выводит месяц, начисления, оплаты и число сирот. Правило `none_failed_min_one_success` допускает пропуск второй ветки |
+
+В `mart_billing` партиция `toYYYYMM(billing_month)` соответствует одному месяцу. Внутри неё достаточно сортировки по `realty_id` для поиска конкретного объекта. Долг вычисляется в `Int64`, поэтому переплата даёт отрицательное значение. В `bad_payments` партиции соответствуют месяцу срока оплаты, а сортировка по объекту, сроку и времени платежа помогает разобрать историю. Обе таблицы используют `ReplicatedMergeTree` и обёртки `_dist` с ключом `(realty_id - 1) % 3`.
+
+### Проверка прогонов Airflow
+
+Проверка выполнялась через REST API Airflow 3.1.0 на отдельном стеке без запущенного продюсера. Для воспроизведения на чистом наборе после `make setup` добавьте в базу `energosbyt` две оплаты одного счёта и одну оплату следующего месяца. Все суммы указаны в копейках.
+
+```sql
+INSERT INTO energosbyt.fact_payments_dist
+SETTINGS insert_distributed_sync = 1, insert_quorum = 2
+VALUES (1, 1, 100, '2023-12-10', now()),
+       (1, 1, 999999, '2023-12-10', now()),
+       (2, 2, 100, '2024-01-10', now());
+```
+
+В UI для нового прогона выберите Trigger и укажите Logical Date в 00:00 UTC. Для повтора откройте существующий прогон в Grid и выберите Clear для всех задач. Дождитесь завершения каждого прогона перед следующим шагом.
+
+| Сценарий | Состояние задач Airflow | Результат в ClickHouse |
+| --- | --- | --- |
+| Trigger 2023-12-15 | `publish` и `summary` успешны, `quarantine` пропущена | Партиция `202311`, 1 000 объектов на 1 000 счетов. Начислено 210 000 000, оплачено 1 000 099. Долг объекта №1 равен −790 099 |
+| Trigger 2024-01-15 и 2024-02-15 | Оба прогона прошли через `publish` | Добавились `202312` и `202401` по 1 000 строк и 217 000 000 начислений. Оплачено 100 и 0 соответственно |
+| Clear ноября | Повторно выполнилась `publish` | В каждом месяце 1 000 уникальных объектов, суммы всех трёх месяцев сохранились |
+| `make demo-orphan`, затем Clear ноября | `quarantine` и `summary` успешны, `publish` пропущена | В карантине появилась запись объекта №999999 на 12 345. Витрина не изменилась |
+| `make demo-fix`, затем Clear ноября | Снова выполнилась `publish` | Платёж удалён из факта. В карантине осталась история обнаружения |
+| В тестовой копии заменили `sum(i.price)` на `sum(i.price) + 1` и запустили 2023-12-16 | В Grid задача `validate_billing` перешла в `Up For Retry`, после третьей попытки — в `failed`. Обе ветки и сводка заблокированы | В логе 1 000 строк и 1 000 счетов, начислено 210 001 000 вместо 210 000 000. После восстановления формулы повтор с явным интервалом с 1 ноября до 1 декабря вернул сумму 210 000 000 |
+
+Для сверки после каждого шага выполните запросы на любом узле кластера.
+
+```sql
+SELECT billing_month, count(), uniqExact(realty_id), sum(charged), sum(paid), sum(debt)
+FROM energosbyt.mart_billing_dist
+GROUP BY billing_month ORDER BY billing_month;
+
+SELECT DISTINCT partition
+FROM cluster('energosbyt', system.parts)
+WHERE active AND database = 'energosbyt' AND table = 'mart_billing'
+ORDER BY partition;
+
+SELECT * FROM energosbyt.bad_payments_dist ORDER BY quarantined_at DESC LIMIT 10;
+```
+
 ## Конфигурация
 
 `.env.local` — единственный файл настроек проекта. Он хранится в репозитории и содержит учебные значения, не предназначенные для использования с реальными секретами.
@@ -288,6 +351,8 @@ Prometheus собирает метрики шести узлов ClickHouse, т�
 | Переменная | Назначение | Значение по умолчанию |
 | --- | --- | --- |
 | `APP_PORT` | Порт HTTP API | `8081` |
+| `AIRFLOW_PORT` | Порт UI и REST API Airflow, отдельный от HTTP API приложения | `8082` |
+| `AIRFLOW_USER` / `AIRFLOW_PASSWORD` | Вход для проверки Airflow, значения должны совпадать с `infra/airflow/passwords.json` | `admin` / `admin` |
 | `CLICKHOUSE_HOST` | Хост ClickHouse для обращений с компьютера | `localhost` |
 | `CLICKHOUSE_PORT` | Нативный порт ClickHouse | `9000` |
 | `CLICKHOUSE_HTTP_PORT` | HTTP-порт ClickHouse | `8123` |
@@ -307,7 +372,12 @@ Prometheus собирает метрики шести узлов ClickHouse, т�
 api/
   Energosbyt.postman_collection.json  # Запросы API и примеры ответов
   README.md                          # Инструкция по работе с коллекцией
+dags/
+  energosbyt_billing.py              # Ежемесячная витрина собираемости платежей
 infra/
+  airflow/                           # Образ, запуск, подключение ClickHouse и вход в UI
+  demo-orphan.sql                    # Платёж без счёта
+  demo-fix.sql                       # Удаление тестового платежа из факта
   grafana/                           # Источники данных и дашборд ЭнергоСбыта
   prometheus.yml                     # Цели сбора метрик
   keeper.xml                         # Кворум Keeper
@@ -364,6 +434,8 @@ docker run --rm --network abds-lab_default --env-file .env.local \
 
 ## Материалы курса
 
+- [Условие лабораторной работы №3](https://github.com/sitnikovik/abds/tree/master/lab/03)
+- [Практика №7. Apache Airflow и TaskFlow API](https://github.com/sitnikovik/abds/tree/master/prac/07)
 - [Условие лабораторной работы №2](https://github.com/sitnikovik/abds/blob/master/lab/02/README.md)
 - [Условие лабораторной работы №1](https://github.com/sitnikovik/abds/blob/master/lab/01/README.md)
 - [Шаблон репозитория и правила контрибьюции](https://github.com/sitnikovik/abds-template)
