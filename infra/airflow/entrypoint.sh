@@ -4,6 +4,9 @@
 
 set -e
 
+# SimpleAuthManager открывает файл на запись. Копия принадлежит пользователю airflow.
+install -m 600 /opt/airflow/passwords.json.template "$AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE"
+
 # Миграции базы метаданных (идемпотентно: при перезапуске — no-op).
 airflow db migrate
 

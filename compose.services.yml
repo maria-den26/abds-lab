@@ -249,7 +249,7 @@ services:
       AIRFLOW__API__SECRET_KEY: "energosbyt-lab-03"
     volumes:
       - ./dags:/opt/airflow/dags:ro
-      - ./infra/airflow/passwords.json:/opt/airflow/passwords.json
+      - ./infra/airflow/passwords.json:/opt/airflow/passwords.json.template:ro
       - ./infra/airflow/connections.json:/opt/airflow/connections.json:ro
       - ./volume/airflow:/opt/airflow/logs
     depends_on:
